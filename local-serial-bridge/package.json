@@ -1,0 +1,14 @@
+{
+  "name": "weightech-serial-bridge",
+  "version": "1.0.0",
+  "description": "Local Serial RS-232 to WebSocket Bridge for WeighTech – Digital Weighbridge Solution",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "serialport": "^12.0.0",
+    "@serialport/parser-readline": "^12.0.0",
+    "ws": "^8.18.0"
+  }
+}

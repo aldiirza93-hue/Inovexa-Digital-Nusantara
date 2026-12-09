@@ -1,0 +1,46 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isTenantActive(tenantId) {
+      return firestore.exists(/databases/(default)/documents/tenants/$(tenantId)) &&
+        firestore.get(/databases/(default)/documents/tenants/$(tenantId)).data.status in ['ACTIVE', 'TRIAL'];
+    }
+
+    function isTenantMember(tenantId) {
+      return isAuthenticated() &&
+        isTenantActive(tenantId) &&
+        firestore.exists(/databases/(default)/documents/tenants/$(tenantId)/members/$(request.auth.uid)) &&
+        firestore.get(/databases/(default)/documents/tenants/$(tenantId)/members/$(request.auth.uid)).data.status == 'ACTIVE';
+    }
+
+    function isTenantAdmin(tenantId) {
+      return isTenantMember(tenantId) &&
+        firestore.get(/databases/(default)/documents/tenants/$(tenantId)/members/$(request.auth.uid)).data.role in ['SUPER_ADMIN', 'ADMIN'];
+    }
+
+    // Isolated company logos per tenant
+    match /tenants/{tenantId}/logos/{fileName} {
+      allow read: if isTenantMember(tenantId);
+      allow write: if isTenantAdmin(tenantId) &&
+        request.resource.size < 2 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+    }
+
+    // Isolated ticket PDF exports per tenant
+    match /tenants/{tenantId}/tickets/{fileName} {
+      allow read, write: if isTenantMember(tenantId) &&
+        request.resource.size < 5 * 1024 * 1024 &&
+        request.resource.contentType == 'application/pdf';
+    }
+  }
+}

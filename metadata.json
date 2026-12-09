@@ -1,0 +1,8 @@
+{
+  "name": "V.2 PT. LESTARI ENERGI ABADI - Weighbridge Management System",
+  "description": "Sistem Manajemen Penimbangan Truk (Weighbridge Management System) dua tahap dengan integrasi indikator RS-232, multi-user RBAC, cetak tiket, laporan Excel/PDF, audit log, dan backup database untuk PT. LESTARI ENERGI ABADI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

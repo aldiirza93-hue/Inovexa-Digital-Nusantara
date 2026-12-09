@@ -1,0 +1,631 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // 0. GLOBAL DEFAULT DENY
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // 1. PRIMITIVES & IDENTITY HELPERS
+    // =========================================================================
+    function isAuthenticated() {
+      return request.auth != null &&
+        request.auth.uid != null &&
+        request.auth.token.email != null;
+    }
+
+    function isTrustedAuth() {
+      return isAuthenticated() &&
+        (request.auth.token.email_verified == true ||
+         request.auth.token.firebase.sign_in_provider == 'password');
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function isOwner(userId) {
+      return isTrustedAuth() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9._:@+-]+$');
+    }
+
+    function isValidTenantId(tenantId) {
+      return tenantId is string && tenantId.size() >= 3 && tenantId.size() <= 32 && tenantId.matches('^[A-Z0-9-]+$');
+    }
+
+    function isValidTicketId(txId) {
+      return txId is string && txId.size() >= 6 && txId.size() <= 64 && txId.matches('^WB-[0-9]{8}-[0-9]{4,6}$');
+    }
+
+    function isValidDateKey(dateKey) {
+      return dateKey is string && dateKey.matches('^[0-9]{8}$');
+    }
+
+    function isValidRole(role) {
+      return role in ['SUPER_ADMIN', 'ADMIN', 'OPERATOR', 'SUPERVISOR'];
+    }
+
+    function isValidUserStatus(status) {
+      return status in ['ACTIVE', 'INACTIVE'];
+    }
+
+    function isValidTenantStatus(status) {
+      return status in ['ACTIVE', 'SUSPENDED', 'PENDING', 'TRIAL'];
+    }
+
+    function isValidTenantPlan(plan) {
+      return plan in ['STARTER', 'PROFESSIONAL', 'ENTERPRISE', 'TRIAL', 'STANDARD', 'PRO'];
+    }
+
+    function hasValidStr(data, field, minLen, maxLen) {
+      return data[field] is string && data[field].size() >= minLen && data[field].size() <= maxLen;
+    }
+
+    function hasValidNum(data, field, minVal, maxVal) {
+      return (data[field] is int || data[field] is float) &&
+        data[field] >= minVal && data[field] <= maxVal;
+    }
+
+    // =========================================================================
+    // 2. PLATFORM SUPER ADMIN HELPERS
+    // =========================================================================
+    function isBootstrapPlatformAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email_verified == true &&
+        authEmailLower() in ['aldiirza93@gmail.com', 'susisusutasik@gmail.com'];
+    }
+
+    function hasPlatformAdminProfile() {
+      return isTrustedAuth() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isPlatformAdmin == true &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'ACTIVE';
+    }
+
+    function isPlatformAdmin() {
+      return isBootstrapPlatformAdmin() || hasPlatformAdminProfile();
+    }
+
+    // =========================================================================
+    // 3. TENANT MEMBERSHIP & ISOLATION HELPERS
+    // =========================================================================
+    function tenantPath(tenantId) {
+      return /databases/$(database)/documents/tenants/$(tenantId);
+    }
+
+    function memberPath(tenantId, uid) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/members/$(uid);
+    }
+
+    function invitePath(tenantId, emailKey) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/invites/$(emailKey);
+    }
+
+    function supportGrantPath(tenantId, uid) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/support_grants/$(uid);
+    }
+
+    function tenantExists(tenantId) {
+      return exists(tenantPath(tenantId));
+    }
+
+    function isTenantActive(tenantId) {
+      return tenantExists(tenantId) &&
+        get(tenantPath(tenantId)).data.status in ['ACTIVE', 'TRIAL'];
+    }
+
+    function hasTenantMember(tenantId) {
+      return isTrustedAuth() && exists(memberPath(tenantId, request.auth.uid));
+    }
+
+    function tenantMemberData(tenantId) {
+      return get(memberPath(tenantId, request.auth.uid)).data;
+    }
+
+    function isTenantStaff(tenantId) {
+      return isTrustedAuth() &&
+        isTenantActive(tenantId) &&
+        hasTenantMember(tenantId) &&
+        tenantMemberData(tenantId).status == 'ACTIVE' &&
+        isValidRole(tenantMemberData(tenantId).role);
+    }
+
+    function isTenantSuperAdmin(tenantId) {
+      return isTenantStaff(tenantId) && tenantMemberData(tenantId).role == 'SUPER_ADMIN';
+    }
+
+    function isTenantAdmin(tenantId) {
+      return isTenantStaff(tenantId) && tenantMemberData(tenantId).role in ['SUPER_ADMIN', 'ADMIN'];
+    }
+
+    function isTenantSupervisorOrAdmin(tenantId) {
+      return isTenantStaff(tenantId) && tenantMemberData(tenantId).role in ['SUPER_ADMIN', 'ADMIN', 'SUPERVISOR'];
+    }
+
+    function isOwnerCreatingTenant(tenantId) {
+      return isTrustedAuth() &&
+        isValidTenantId(tenantId) &&
+        existsAfter(tenantPath(tenantId)) &&
+        getAfter(tenantPath(tenantId)).data.ownerUid == request.auth.uid;
+    }
+
+    function hasActiveSupportGrant(tenantId) {
+      return isPlatformAdmin() &&
+        exists(supportGrantPath(tenantId, request.auth.uid)) &&
+        get(supportGrantPath(tenantId, request.auth.uid)).data.isActive == true &&
+        get(supportGrantPath(tenantId, request.auth.uid)).data.expiresAt > request.time;
+    }
+
+    // =========================================================================
+    // 4. PLATFORM-LEVEL COLLECTIONS
+    // =========================================================================
+
+    match /platform_settings/{settingId} {
+      allow get: if isTrustedAuth();
+      allow list: if isPlatformAdmin();
+      allow create, update: if isPlatformAdmin() &&
+        settingId == 'main' &&
+        hasValidStr(incoming(), 'platformName', 2, 160) &&
+        incoming().allowSelfRegistration is bool;
+      allow delete: if false;
+    }
+
+    match /platform_sequences/{seqId} {
+      allow get: if isTrustedAuth() && seqId == 'tenants';
+      allow list: if isPlatformAdmin();
+      allow create: if isTrustedAuth() &&
+        seqId == 'tenants' &&
+        incoming().lastNumber is int &&
+        incoming().lastNumber >= 1 &&
+        incoming().lastNumber <= 10;
+      allow update: if isTrustedAuth() &&
+        seqId == 'tenants' &&
+        incoming().lastNumber is int &&
+        (incoming().lastNumber == existing().lastNumber + 1 || isPlatformAdmin());
+      allow delete: if false;
+    }
+
+    match /company_email_registry/{emailKey} {
+      allow get: if isTrustedAuth() && isValidId(emailKey);
+      allow list: if isPlatformAdmin();
+      allow create: if isTrustedAuth() &&
+        isValidId(emailKey) &&
+        isValidTenantId(incoming().tenantId) &&
+        hasValidStr(incoming(), 'companyEmail', 3, 200) &&
+        incoming().ownerUid == request.auth.uid;
+      allow update: if isPlatformAdmin();
+      allow delete: if false;
+    }
+
+    match /platform_audit_logs/{logId} {
+      allow get, list: if isPlatformAdmin();
+      allow create: if isTrustedAuth() &&
+        isValidId(logId) &&
+        incoming().actorUid == request.auth.uid &&
+        hasValidStr(incoming(), 'action', 2, 100) &&
+        hasValidStr(incoming(), 'summary', 2, 1000);
+      allow update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isPlatformAdmin();
+      allow list: if isPlatformAdmin();
+
+      allow create: if isOwner(userId) &&
+        incoming().uid == userId &&
+        hasValidStr(incoming(), 'email', 3, 200) &&
+        hasValidStr(incoming(), 'fullName', 1, 140) &&
+        incoming().status == 'ACTIVE' &&
+        (isBootstrapPlatformAdmin() ||
+          (!('isPlatformAdmin' in incoming()) || incoming().isPlatformAdmin == false));
+
+      allow update: if (isOwner(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().email == existing().email &&
+          incoming().createdAt == existing().createdAt &&
+          (isBootstrapPlatformAdmin() ||
+            (!('isPlatformAdmin' in incoming()) && !('isPlatformAdmin' in existing())) ||
+            incoming().isPlatformAdmin == existing().isPlatformAdmin)) ||
+        (isPlatformAdmin() &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt);
+
+      allow delete: if false;
+
+      match /memberships/{tenantId} {
+        allow get, list: if isOwner(userId) || isPlatformAdmin();
+
+        allow create: if isValidTenantId(tenantId) &&
+          incoming().tenantId == tenantId &&
+          isValidRole(incoming().role) &&
+          isValidUserStatus(incoming().status) &&
+          (
+            (isOwner(userId) && isOwnerCreatingTenant(tenantId) && incoming().role == 'SUPER_ADMIN') ||
+            (isOwner(userId) && exists(invitePath(tenantId, authEmailLower())) &&
+              incoming().role == get(invitePath(tenantId, authEmailLower())).data.role) ||
+            (isOwner(userId) && exists(memberPath(tenantId, userId)) &&
+              incoming().role == get(memberPath(tenantId, userId)).data.role) ||
+            (isOwner(userId) && isBootstrapPlatformAdmin() && tenantId == 'LEA-0001' && incoming().role == 'SUPER_ADMIN') ||
+            isTenantSuperAdmin(tenantId)
+          );
+
+        allow update: if isValidTenantId(tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          (
+            isTenantSuperAdmin(tenantId) ||
+            (isOwner(userId) &&
+              incoming().role == existing().role &&
+              incoming().status == existing().status) ||
+            (isPlatformAdmin() &&
+              incoming().role == existing().role)
+          );
+
+        allow delete: if isTenantSuperAdmin(tenantId) || isPlatformAdmin();
+      }
+    }
+
+    match /pending_invites/{emailKey}/tenants/{tenantId} {
+      allow get, list: if (isTrustedAuth() && authEmailLower() == emailKey) ||
+        isTenantSuperAdmin(tenantId) ||
+        isPlatformAdmin();
+      allow create, update: if isTenantSuperAdmin(tenantId) &&
+        isValidTenantId(tenantId) &&
+        incoming().tenantId == tenantId &&
+        incoming().email == emailKey &&
+        isValidRole(incoming().role);
+      allow delete: if isTenantSuperAdmin(tenantId) ||
+        (isTrustedAuth() && authEmailLower() == emailKey);
+    }
+
+    // =========================================================================
+    // 5. TENANT ROOT & ISOLATED PER-COMPANY SUBCOLLECTIONS
+    // =========================================================================
+    match /tenants/{tenantId} {
+      allow get: if isPlatformAdmin() ||
+        hasTenantMember(tenantId) ||
+        (isTrustedAuth() && existing().ownerUid == request.auth.uid);
+      allow list: if isPlatformAdmin();
+
+      allow create: if isTrustedAuth() &&
+        isValidTenantId(tenantId) &&
+        incoming().tenantId == tenantId &&
+        incoming().companyCode == tenantId &&
+        hasValidStr(incoming(), 'officialName', 2, 180) &&
+        hasValidStr(incoming(), 'shortName', 1, 80) &&
+        hasValidStr(incoming(), 'email', 3, 200) &&
+        isValidTenantStatus(incoming().status) &&
+        isValidTenantPlan(incoming().plan) &&
+        (
+          (incoming().ownerUid == request.auth.uid && incoming().status in ['ACTIVE', 'TRIAL']) ||
+          isPlatformAdmin()
+        );
+
+      allow update: if isValidTenantId(tenantId) &&
+        incoming().tenantId == existing().tenantId &&
+        incoming().companyCode == existing().companyCode &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().registeredAt == existing().registeredAt &&
+        isValidTenantStatus(incoming().status) &&
+        isValidTenantPlan(incoming().plan) &&
+        (
+          isPlatformAdmin() ||
+          (isTenantSuperAdmin(tenantId) &&
+            incoming().status == existing().status &&
+            incoming().plan == existing().plan)
+        );
+
+      allow delete: if false;
+
+      match /members/{userId} {
+        allow get: if isOwner(userId) || isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow list: if isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+
+        allow create: if isValidId(userId) &&
+          incoming().tenantId == tenantId &&
+          incoming().uid == userId &&
+          isValidRole(incoming().role) &&
+          isValidUserStatus(incoming().status) &&
+          hasValidStr(incoming(), 'email', 3, 200) &&
+          hasValidStr(incoming(), 'fullName', 1, 140) &&
+          (
+            isTenantSuperAdmin(tenantId) ||
+            (isOwner(userId) && isOwnerCreatingTenant(tenantId) &&
+              incoming().role == 'SUPER_ADMIN' && incoming().status == 'ACTIVE') ||
+            (isOwner(userId) && isTenantActive(tenantId) &&
+              exists(invitePath(tenantId, authEmailLower())) &&
+              incoming().role == get(invitePath(tenantId, authEmailLower())).data.role &&
+              incoming().status == 'ACTIVE') ||
+            (isOwner(userId) && isBootstrapPlatformAdmin() && tenantId == 'LEA-0001' &&
+              incoming().role == 'SUPER_ADMIN' && incoming().status == 'ACTIVE')
+          );
+
+        allow update: if incoming().tenantId == tenantId &&
+          incoming().uid == existing().uid &&
+          isValidRole(incoming().role) &&
+          isValidUserStatus(incoming().status) &&
+          (
+            isTenantSuperAdmin(tenantId) ||
+            (isOwner(userId) &&
+              isTenantActive(tenantId) &&
+              incoming().role == existing().role &&
+              incoming().status == existing().status &&
+              incoming().email == existing().email)
+          );
+
+        allow delete: if isTenantSuperAdmin(tenantId) && !isOwner(userId);
+      }
+
+      match /invites/{emailKey} {
+        allow get: if isTenantAdmin(tenantId) ||
+          (isTrustedAuth() && authEmailLower() == emailKey) ||
+          hasActiveSupportGrant(tenantId);
+        allow list: if isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create, update: if isTenantSuperAdmin(tenantId) &&
+          isValidId(emailKey) &&
+          incoming().tenantId == tenantId &&
+          incoming().email == emailKey &&
+          isValidRole(incoming().role) &&
+          hasValidStr(incoming(), 'fullName', 1, 140);
+        allow delete: if isTenantSuperAdmin(tenantId) ||
+          (isTrustedAuth() && authEmailLower() == emailKey);
+      }
+
+      match /support_grants/{adminUid} {
+        allow get: if isTenantSuperAdmin(tenantId) ||
+          (isPlatformAdmin() && request.auth.uid == adminUid);
+        allow list: if isTenantSuperAdmin(tenantId) || isPlatformAdmin();
+        allow create, update: if isTenantSuperAdmin(tenantId) &&
+          incoming().tenantId == tenantId &&
+          incoming().adminUid == adminUid &&
+          incoming().grantedByUid == request.auth.uid &&
+          incoming().isActive is bool &&
+          hasValidStr(incoming(), 'reason', 3, 500) &&
+          incoming().expiresAt is timestamp;
+        allow delete: if isTenantSuperAdmin(tenantId);
+      }
+
+      match /company_settings/{settingId} {
+        allow get: if isTenantStaff(tenantId) ||
+          hasActiveSupportGrant(tenantId) ||
+          (isTrustedAuth() && tenantExists(tenantId) && get(tenantPath(tenantId)).data.ownerUid == request.auth.uid);
+        allow list: if isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if settingId == 'main' &&
+          incoming().tenantId == tenantId &&
+          hasValidStr(incoming(), 'officialName', 2, 180) &&
+          (isTenantSuperAdmin(tenantId) || isOwnerCreatingTenant(tenantId));
+        allow update: if settingId == 'main' &&
+          isTenantAdmin(tenantId) &&
+          incoming().tenantId == tenantId &&
+          hasValidStr(incoming(), 'officialName', 2, 180);
+        allow delete: if false;
+      }
+
+      match /weighing_settings/{settingId} {
+        allow get: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+        allow list: if isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if settingId == 'scale_main' &&
+          incoming().tenantId == tenantId &&
+          hasValidNum(incoming(), 'baudRate', 300, 921600) &&
+          (isTenantSuperAdmin(tenantId) || isOwnerCreatingTenant(tenantId));
+        allow update: if settingId == 'scale_main' &&
+          isTenantAdmin(tenantId) &&
+          incoming().tenantId == tenantId &&
+          hasValidNum(incoming(), 'baudRate', 300, 921600);
+        allow delete: if false;
+      }
+
+      match /vehicles/{vehicleId} {
+        allow get, list: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantStaff(tenantId) &&
+          isValidId(vehicleId) &&
+          incoming().tenantId == tenantId &&
+          hasValidStr(incoming(), 'plateNumber', 2, 40);
+        allow update, delete: if isTenantAdmin(tenantId) &&
+          (request.method == 'delete' || incoming().tenantId == tenantId);
+      }
+
+      match /drivers/{driverId} {
+        allow get, list: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantAdmin(tenantId) &&
+          isValidId(driverId) &&
+          incoming().tenantId == tenantId &&
+          hasValidStr(incoming(), 'name', 2, 120);
+        allow update, delete: if isTenantAdmin(tenantId) &&
+          (request.method == 'delete' || incoming().tenantId == tenantId);
+      }
+
+      match /products/{productId} {
+        allow get, list: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantAdmin(tenantId) &&
+          isValidId(productId) &&
+          incoming().tenantId == tenantId &&
+          hasValidStr(incoming(), 'name', 2, 140);
+        allow update, delete: if isTenantAdmin(tenantId) &&
+          (request.method == 'delete' || incoming().tenantId == tenantId);
+      }
+
+      match /suppliers/{supplierId} {
+        allow get, list: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantAdmin(tenantId) &&
+          isValidId(supplierId) &&
+          incoming().tenantId == tenantId &&
+          hasValidStr(incoming(), 'name', 2, 160);
+        allow update, delete: if isTenantAdmin(tenantId) &&
+          (request.method == 'delete' || incoming().tenantId == tenantId);
+      }
+
+      match /customers/{customerId} {
+        allow get, list: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantAdmin(tenantId) &&
+          isValidId(customerId) &&
+          incoming().tenantId == tenantId &&
+          hasValidStr(incoming(), 'name', 2, 160);
+        allow update, delete: if isTenantAdmin(tenantId) &&
+          (request.method == 'delete' || incoming().tenantId == tenantId);
+      }
+
+      match /ticket_sequences/{dateKey} {
+        allow get: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+        allow list: if isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantStaff(tenantId) &&
+          isValidDateKey(dateKey) &&
+          incoming().tenantId == tenantId &&
+          incoming().dateKey == dateKey &&
+          incoming().lastNumber is int &&
+          incoming().lastNumber >= 1;
+        allow update: if isTenantStaff(tenantId) &&
+          isValidDateKey(dateKey) &&
+          incoming().tenantId == tenantId &&
+          incoming().dateKey == dateKey &&
+          incoming().lastNumber is int &&
+          (incoming().lastNumber == existing().lastNumber + 1 || isTenantSuperAdmin(tenantId));
+        allow delete: if false;
+      }
+
+      match /weighing_transactions/{txId} {
+        allow get, list: if isTenantStaff(tenantId) || hasActiveSupportGrant(tenantId);
+
+        allow create: if isTenantStaff(tenantId) &&
+          isValidTicketId(txId) &&
+          incoming().tenantId == tenantId &&
+          incoming().ticketNumber == txId &&
+          hasValidStr(incoming(), 'plateNumber', 2, 40) &&
+          hasValidStr(incoming(), 'driverName', 1, 120) &&
+          hasValidStr(incoming(), 'productName', 1, 140) &&
+          hasValidNum(incoming(), 'firstWeightKg', 1, 500000) &&
+          (
+            incoming().status == 'PENDING' ||
+            (isTenantSuperAdmin(tenantId) && incoming().status in ['COMPLETED', 'CANCELLED'])
+          );
+
+        allow update: if isTenantStaff(tenantId) &&
+          incoming().tenantId == tenantId &&
+          existing().tenantId == tenantId &&
+          incoming().ticketNumber == existing().ticketNumber &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().status in ['PENDING', 'COMPLETED', 'CANCELLED'] &&
+          (
+            existing().status == 'PENDING' ||
+            isTenantAdmin(tenantId)
+          );
+
+        allow delete: if false;
+      }
+
+      match /weighing_readings/{readingId} {
+        allow get, list: if isTenantSupervisorOrAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantStaff(tenantId) &&
+          isValidId(readingId) &&
+          incoming().tenantId == tenantId;
+        allow update, delete: if false;
+      }
+
+      match /audit_logs/{logId} {
+        allow get, list: if isTenantSupervisorOrAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if (isTenantStaff(tenantId) || isOwnerCreatingTenant(tenantId)) &&
+          isValidId(logId) &&
+          incoming().tenantId == tenantId &&
+          incoming().actorUid == request.auth.uid &&
+          hasValidStr(incoming(), 'action', 2, 100);
+        allow update, delete: if false;
+      }
+
+      match /backup_logs/{logId} {
+        allow get, list: if isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId);
+        allow create: if isTenantAdmin(tenantId) &&
+          isValidId(logId) &&
+          incoming().tenantId == tenantId &&
+          incoming().type in ['MANUAL_BACKUP', 'SCHEDULED_BACKUP', 'RESTORE', 'SCHEDULE_UPDATE', 'LEGACY_MIGRATION', 'BACKUP'];
+        allow update, delete: if false;
+      }
+    }
+
+    // =========================================================================
+    // 6. LEGACY ROOT COLLECTIONS (READ-ONLY FOR NON-DESTRUCTIVE MIGRATION TO LEA-0001)
+    // =========================================================================
+    function canReadLegacyRoot() {
+      return isPlatformAdmin() || isTenantSuperAdmin('LEA-0001');
+    }
+
+    match /company_settings/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /weighing_settings/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /vehicles/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /drivers/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /products/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /suppliers/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /customers/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /ticket_sequences/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /weighing_transactions/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /weighing_readings/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /audit_logs/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /backup_logs/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+
+    match /user_invites/{docId} {
+      allow get, list: if canReadLegacyRoot();
+      allow write: if false;
+    }
+  }
+}
